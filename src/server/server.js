@@ -3589,6 +3589,140 @@ async function handleSearch(req, res, query, platform = 'ytmusic', limit = 12, o
   return res.end(JSON.stringify(result));
 }
 
+
+// ---- "My Wave" built from SoundCloud (related tracks of the user's seeds) ----
+async function scWaveApiJson(pathAndQuery, timeoutMs = 5000) {
+  let cid = await refreshSoundCloudClientId(false);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sep = pathAndQuery.includes('?') ? '&' : '?';
+    let r;
+    try {
+      r = await fetch(`https://api-v2.soundcloud.com${pathAndQuery}${sep}client_id=${cid}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (_) { return null; }
+    if (r.status === 401 || r.status === 403) { cid = await refreshSoundCloudClientId(true); continue; }
+    if (!r.ok) return null;
+    try { return await r.json(); } catch (_) { return null; }
+  }
+  return null;
+}
+
+function scWaveItems(json) {
+  if (!json) return [];
+  const list = Array.isArray(json) ? json : (Array.isArray(json.collection) ? json.collection : []);
+  return list.map(it => (it && it.track) ? it.track : it).filter(Boolean);
+}
+
+function mapScWaveTrack(t) {
+  if (!t || t.id == null || !t.title) return null;
+  if (t.streamable === false || t.policy === 'BLOCK' || t.policy === 'SNIP') return null;
+  const dur = Number(t.duration || t.full_duration || 0);
+  if (dur < 60000 || dur > 12 * 60000) return null;
+  const rawThumb = t.artwork_url || (t.user && t.user.avatar_url) || '';
+  if (!rawThumb) return null;
+  const thumbnail = rawThumb.replace('-large', '-t500x500');
+  return {
+    id: String(t.id),
+    title: String(t.title),
+    artist: (t.user && (t.user.username || t.user.full_name)) || (t.publisher_metadata && t.publisher_metadata.artist) || 'unknown artist',
+    duration: Math.round(dur / 1000),
+    thumbnail,
+    url: normalizeSoundCloudUrl(t.permalink_url || ''),
+    platform: 'soundcloud',
+    isCached: false
+  };
+}
+
+async function recommendScVibeTracks(historyTracks, favoriteTracks, limit = 10, clientProfile = null, extra = {}) {
+  const hist = (historyTracks || []).map(normalizeTrack).filter(Boolean);
+  const favs = (favoriteTracks || []).map(normalizeTrack).filter(Boolean);
+
+  const heardIds = new Set();
+  const heardKeys = new Set();
+  [...hist, ...favs].forEach(t => {
+    if (t.id) heardIds.add(String(t.id));
+    const k = getTrackNormalizedKey(t.artist, t.title);
+    if (k) heardKeys.add(k);
+  });
+
+  const avoidKeys = new Set(Array.isArray(extra?.avoid?.keys) ? extra.avoid.keys : []);
+  const avoidArtists = new Set((Array.isArray(extra?.avoid?.artists) ? extra.avoid.artists : []).map(normalizeArtistName).filter(Boolean));
+  const rawAvoidIds = Array.isArray(extra?.avoid?.ids) ? extra.avoid.ids : [];
+  const avoidIds = new Set(rawAvoidIds.map(id => String(id || '').trim()).filter(Boolean));
+
+  let candidateSeeds = [];
+  if (Array.isArray(extra?.seeds) && extra.seeds.length > 0) {
+    candidateSeeds = extra.seeds.map(s => ({ artist: s.artist || '', title: s.title || '', id: s.id || '', platform: s.platform || '', weight: Number(s.weight) || 1 }));
+  } else {
+    const m = new Map();
+    favs.forEach(t => { const k = getTrackNormalizedKey(t.artist, t.title); if (k && !m.has(k)) m.set(k, { artist: t.artist, title: t.title, id: t.id, platform: t.platform, weight: 3 }); });
+    hist.forEach(t => { const k = getTrackNormalizedKey(t.artist, t.title); if (k && !m.has(k)) m.set(k, { artist: t.artist, title: t.title, id: t.id, platform: t.platform, weight: 1 }); });
+    candidateSeeds = Array.from(m.values()).slice(0, 12);
+  }
+  // SoundCloud tracks can be used directly, give them a head start
+  candidateSeeds.forEach(sd => { if (sd.platform === 'soundcloud' && /^\d+$/.test(String(sd.id))) sd.weight = (Number(sd.weight) || 1) * 2; });
+  const chosen = pickWeightedSeeds(candidateSeeds.filter(sd => sd.artist || sd.title || sd.id), 4);
+
+  const pool = new Map();
+  const addToPool = (t) => {
+    const m = mapScWaveTrack(t);
+    if (m && !pool.has(m.id)) pool.set(m.id, m);
+  };
+
+  await Promise.all(chosen.map(async (sd) => {
+    let id = (sd.platform === 'soundcloud' && /^\d+$/.test(String(sd.id))) ? String(sd.id) : null;
+    if (!id) {
+      const q = `${sd.artist} ${sd.title}`.trim();
+      if (!q) return;
+      const first = scWaveItems(await scWaveApiJson(`/search/tracks?q=${encodeURIComponent(q)}&limit=3`)).find(t => t && t.id);
+      if (first) id = String(first.id);
+    }
+    if (!id) return;
+    scWaveItems(await scWaveApiJson(`/tracks/${id}/related?limit=25`)).forEach(addToPool);
+  }));
+
+  // not enough related tracks: top up with the user's favourite artists
+  if (pool.size < limit * 2) {
+    const topArtists = (Array.isArray(clientProfile?.topArtists) && clientProfile.topArtists.length > 0)
+      ? clientProfile.topArtists.map(a => typeof a === 'string' ? a : a?.name).filter(Boolean)
+      : chosen.map(sd => sd.artist).filter(Boolean);
+    await Promise.all([...new Set(topArtists)].slice(0, 3).map(async (name) => {
+      scWaveItems(await scWaveApiJson(`/search/tracks?q=${encodeURIComponent(name)}&limit=15`)).forEach(addToPool);
+    }));
+  }
+
+  // still nothing (new user / offline taste data): SoundCloud trending
+  if (pool.size === 0) {
+    scWaveItems(await scWaveApiJson(`/charts?kind=trending&genre=${encodeURIComponent('soundcloud:genres:all-music')}&limit=${Math.max(24, limit * 2)}`)).forEach(addToPool);
+  }
+
+  const arr = Array.from(pool.values());
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+
+  const finalTracks = [];
+  for (const t of arr) {
+    if (finalTracks.length >= limit) break;
+    const key = getTrackNormalizedKey(t.artist, t.title);
+    const art = normalizeArtistName(t.artist);
+    if (heardIds.has(t.id) || avoidIds.has(t.id) || avoidIds.has(`soundcloud:${t.id}`)) continue;
+    if (key && (heardKeys.has(key) || avoidKeys.has(key))) continue;
+    if (art && avoidArtists.has(art)) continue;
+    if (finalTracks.filter(x => normalizeArtistName(x.artist) === art).length >= 2) continue;
+    if (finalTracks.some(x => isDuplicateOrVariantTrack(x, t))) continue;
+    finalTracks.push(t);
+  }
+
+  return {
+    profile: { topArtists: clientProfile?.topArtists || [], seedArtists: chosen.map(sd => sd.artist).filter(Boolean), trackCount: hist.length + favs.length, source: 'soundcloud' },
+    tracks: finalTracks
+  };
+}
+
 async function handleVibeRecommendations(req, res, payload) {
   const historyTracks = Array.isArray(payload?.history) ? payload.history : [];
   const favoriteTracks = Array.isArray(payload?.favorites) ? payload.favorites : [];
@@ -3601,8 +3735,12 @@ async function handleVibeRecommendations(req, res, payload) {
     refresh: payload?.refresh
   };
 
+  const waveSource = String(payload?.source || '').toLowerCase() === 'soundcloud' ? 'soundcloud' : 'youtube';
+
   try {
-    const vibePromise = recommendVibeTracks(historyTracks, favoriteTracks, platform, limit, clientProfile, extra);
+    const vibePromise = waveSource === 'soundcloud'
+      ? recommendScVibeTracks(historyTracks, favoriteTracks, limit, clientProfile, extra)
+      : recommendVibeTracks(historyTracks, favoriteTracks, platform, limit, clientProfile, extra);
     const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Vibe recommendation timeout')), 7000));
     const result = await Promise.race([vibePromise, timeoutPromise]);
     if (result && Array.isArray(result.tracks)) {
@@ -7686,6 +7824,25 @@ function fetchNetEaseWords(title, artist, targetDuration) {
 
 const SERVER_TOKEN = crypto.randomBytes(24).toString('hex');
 
+// SoundCloud account (sign-in session, likes sync, imports)
+const scAuth = require('./soundcloud-auth');
+let scCachedIdSetState = { at: 0, set: new Set() };
+async function scGetCachedIdSet() {
+  if (Date.now() - scCachedIdSetState.at < 5000) return scCachedIdSetState.set;
+  const files = await fs.promises.readdir(CACHE_DIR).catch(() => []);
+  const set = new Set();
+  for (const f of files) {
+    if (f.includes('.temp.')) continue;
+    const m = f.match(/^(.+)\.(opus|webm|m4a|mp3)$/);
+    if (m) set.add(m[1]);
+  }
+  scCachedIdSetState = { at: Date.now(), set };
+  return set;
+}
+scAuth.init({ getClientId: () => refreshSoundCloudClientId(false), getCachedIdSet: scGetCachedIdSet });
+
+
+
 const TOKEN_PROTECTED_ROUTES = new Set([
   '/api/yt-cookies-from-browser',
   '/api/save-track-source',
@@ -7723,7 +7880,14 @@ const TOKEN_PROTECTED_ROUTES = new Set([
   '/api/yandex-import',
   '/api/tiktok-import',
   '/api/vk-import',
-  '/api/check-playlist-unavailable'
+  '/api/check-playlist-unavailable',
+  '/api/sc-status',
+  '/api/sc-likes',
+  '/api/sc-like',
+  '/api/sc-playlists',
+  '/api/sc-liked-playlists',
+  '/api/sc-playlist-tracks',
+  '/api/sc-logout'
 ]);
 
 function getServerToken() {
@@ -11057,6 +11221,51 @@ async function requestHandler(req, res) {
   if (TOKEN_PROTECTED_ROUTES.has(parsedUrl.pathname) && !tokenMatches(req.headers['x-riff-token'])) {
     res.writeHead(403, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ success: false, error: 'forbidden' }));
+  }
+
+  if (pathname.startsWith('/api/sc-')) {
+    const scJson = (obj) => { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(obj)); };
+    const scFail = (e) => scJson({ success: false, error: e && e.message ? e.message : String(e), code: (e && e.code) || null });
+    const q = parsedUrl.query || {};
+    try {
+      if (pathname === '/api/sc-status') return scJson({ success: true, ...(await scAuth.getStatus()) });
+      if (pathname === '/api/sc-likes') {
+        const max = Math.max(1, Math.min(parseInt(q.max || '5000', 10) || 5000, 10000));
+        const tracks = await scAuth.getLikes(max);
+        return scJson({ success: true, count: tracks.length, tracks });
+      }
+      if (pathname === '/api/sc-playlists') {
+        const max = Math.max(1, Math.min(parseInt(q.max || '1000', 10) || 1000, 2000));
+        const playlists = await scAuth.getOwnPlaylists(max);
+        return scJson({ success: true, count: playlists.length, playlists });
+      }
+      if (pathname === '/api/sc-liked-playlists') {
+        const max = Math.max(1, Math.min(parseInt(q.max || '1000', 10) || 1000, 2000));
+        const playlists = await scAuth.getLikedPlaylists(max);
+        return scJson({ success: true, count: playlists.length, playlists });
+      }
+      if (pathname === '/api/sc-playlist-tracks') {
+        const playlist = await scAuth.getPlaylistTracks(q.id || '');
+        return scJson({ success: true, ...playlist });
+      }
+      if (pathname === '/api/sc-like' && req.method === 'POST') {
+        let raw = '';
+        await new Promise((resolve) => {
+          req.on('data', (c) => { raw += c; if (raw.length > 10000) req.destroy(); });
+          req.on('end', resolve);
+          req.on('error', resolve);
+        });
+        const body = JSON.parse(raw || '{}');
+        const r = await scAuth.setTrackLike(body.trackId, !!body.liked);
+        return scJson({ success: true, ...r });
+      }
+      if (pathname === '/api/sc-logout' && req.method === 'POST') {
+        const r = await scAuth.logout();
+        return scJson({ success: true, ...r });
+      }
+    } catch (e) {
+      return scFail(e);
+    }
   }
 
   if (parsedUrl.pathname === '/api/default-settings' && req.method === 'GET') {

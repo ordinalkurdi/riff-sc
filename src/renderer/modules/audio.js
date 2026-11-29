@@ -1263,7 +1263,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
     } finally {
       clearTimeout(fetchAbortTimeout);
     }
-    if (state.isRadioQueue && state.queue.length - 1 - state.queueIndex <= 3) ensureInfiniteWaveQueue();
+    if (state.isRadioQueue && state.queue.length - 1 - state.queueIndex <= 10) ensureInfiniteWaveQueue();
     if (typeof autoplayEnabled === 'function' && autoplayEnabled()) ensureAutoplayBuffer();
   }
 
@@ -1615,6 +1615,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           platform: 'youtube',
+          source: (typeof getWaveSource === 'function' ? getWaveSource() : 'youtube'),
           limit: 12,
           clientProfile: taste,
           seeds: taste.seeds || [],
@@ -1894,8 +1895,12 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
         }
         if (state.queue.length === 0) return;
         if (nextIdx < 0) {
-          const eligible = state.queue.map((track, index) => index)
+          let eligible = state.queue.map((track, index) => index)
             .filter(index => !isTrackBlocked(state.queue[index]) && !isArtistBlocked(state.queue[index]?.artist));
+          if (state.myWaveActive && typeof waveTrackMatchesSource === 'function') {
+            const sameSource = eligible.filter(index => waveTrackMatchesSource(state.queue[index]));
+            if (sameSource.length > 0) eligible = sameSource;
+          }
           if (eligible.length === 0) return;
           if (!state._shufflePlayedIndices) state._shufflePlayedIndices = new Set();
           if (!state._shufflePlayedIds) state._shufflePlayedIds = new Set();
@@ -3453,6 +3458,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
           history: (state.history || []).slice(0, 30),
           favorites: (state.favorites || []).slice(0, 25),
           platform: 'youtube',
+          source: (typeof getWaveSource === 'function' ? getWaveSource() : 'youtube'),
           limit: 8,
           clientProfile: profile,
           seeds: profile.seeds,
@@ -3466,6 +3472,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
         const newTracks = [];
         for (const t of data.tracks) {
           if (!t) continue;
+          if (typeof waveTrackMatchesSource === 'function' && !waveTrackMatchesSource(t)) continue;
           const cid = (typeof getTrackCanonicalId === 'function' ? getTrackCanonicalId(t) : '') || (t.id ? String(t.id).trim() : '');
           const nkey = (t.artist && t.title && typeof getTrackNormalizedKey === 'function') ? getTrackNormalizedKey(t.artist, t.title) : '';
           if ((cid && existingIds.has(cid)) || (nkey && existingKeys.has(nkey))) continue;
@@ -3475,6 +3482,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
         }
         if (newTracks.length > 0) {
           state.queue.push(...newTracks);
+          if (typeof waveAppend === 'function') waveAppend(newTracks, { queue: false });
           updateQueueBadge();
           renderQueueView();
           return true;
@@ -3492,7 +3500,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
     if (!state.isRadioQueue && !force) return false;
     if (state._waveReplenishBusy) return false;
     const remaining = state.queue.length - 1 - state.queueIndex;
-    if (!force && remaining > 3) return false;
+    if (!force && remaining > 10) return false;
     state._waveReplenishBusy = true;
     try {
       const port = state.serverPort || 38472;
@@ -3530,6 +3538,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
       const fresh = [];
       for (const t of incoming) {
         if (!t || !t.title || (!t.id && !t.url)) continue;
+        if (typeof waveTrackMatchesSource === 'function' && !waveTrackMatchesSource(t)) continue;
         const tid = (typeof getTrackCanonicalId === 'function' ? getTrackCanonicalId(t) : '') || (t.id ? String(t.id).trim() : '');
         const tkey = (t.artist && t.title && typeof getTrackNormalizedKey === 'function') ? getTrackNormalizedKey(t.artist, t.title) : '';
         if ((tid && seenIds.has(tid)) || (tkey && seenKeys.has(tkey))) continue;
@@ -3541,6 +3550,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
         const startIdx = state.queue.length;
         state.queue.push(...fresh);
         if (typeof rememberWaveShown === 'function') rememberWaveShown(fresh);
+        if (state.myWaveActive && typeof waveAppend === 'function') waveAppend(fresh, { queue: false });
         if (el.queueCount) el.queueCount.textContent = String(state.queue.length);
         if (state.currentView === 'queue' && el.queueTracksList) {
           el.queueTracksList.querySelector('.empty-hint')?.remove();
@@ -3575,6 +3585,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
       const seenPoolKeys = new Set();
       const seenPoolIds = new Set();
       const pool = favs.filter(t => {
+        if (typeof waveTrackMatchesSource === 'function' && !waveTrackMatchesSource(t)) return false;
         const id = getTrackCanonicalId(t);
         const key = getTrackNormalizedKey(t.artist, t.title);
         if (!id && !key) return false;
@@ -3638,6 +3649,7 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
       if (btn.classList.contains('loading')) return;
 
       const wrapper = document.querySelector('#section-my-wave .my-wave-carousel-wrapper');
+      if (typeof waveCancelFill === 'function') waveCancelFill();
       btn.classList.add('loading');
       if (wrapper) wrapper.classList.add('loading');
 
@@ -3658,6 +3670,10 @@ window.rememberWaveShown = window.rememberWaveShown || function(fresh) {};
         const ok = await fetchPersonalVibe(true);
         if (!ok) {
           showToast('Could not refresh', 'error');
+        } else {
+          const skipPlay = window._waveRefreshNoAutoplay;
+          window._waveRefreshNoAutoplay = false;
+          if (!skipPlay && typeof startNewWave === 'function' && (typeof homeMode === 'undefined' || homeMode === 'wave')) startNewWave();
         }
       } catch (err) {
         showToast('Could not refresh', 'error');

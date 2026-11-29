@@ -20877,11 +20877,31 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 });
 
-
-
-
-
-
-
-
-
+.wave-source-toggle {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--md-sys-color-surface-container-high);
+  flex-shrink: 0;
+}
+.wave-source-btn {
+  height: 26px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font: inherit;
+  font-size: calc(12px * var(--font-scale, 1));
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.wave-source-btn:hover {
+  color: var(--md-sys-color-on-surface);
+}
+.wave-source-btn.active {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}

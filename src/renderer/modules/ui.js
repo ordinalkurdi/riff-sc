@@ -569,6 +569,7 @@ window.customThemes = customThemes;
   }
 
   function updateNowPlayingUI(track) {
+    if (typeof waveFollowTrack === 'function') waveFollowTrack(track);
     if (el.playbarTitle) {
       el.playbarTitle.textContent = track.title || 'Untitled';
       el.playbarTitle.dataset.origTitle = track.title || '';
@@ -8206,14 +8207,20 @@ function bindCoverHoldZoom(wrapEl) {
 
   async function fetchPersonalVibe(forceRefresh = false) {
     const cachedVibe = !forceRefresh && ((window.HomeCache && window.HomeCache.get('home_vibe')) || safeJson('riff_my_wave_cache', null)?.tracks);
-    if (cachedVibe && Array.isArray(cachedVibe) && cachedVibe.length > 0) {
-      state.vibeTracks = cachedVibe.filter(t => !isTrackBlocked(t) && !isArtistBlocked(t.artist) && !isTrackFailedOrUnavailable(t) && Boolean(getTrackThumbUrl(t)));
+    const cachedSameSource = (cachedVibe && Array.isArray(cachedVibe))
+      ? cachedVibe.filter(t => (typeof waveTrackMatchesSource === 'function' ? waveTrackMatchesSource(t) : true))
+      : [];
+    if (cachedSameSource.length > 0) {
+      state.vibeTracks = cachedSameSource.filter(t => !isTrackBlocked(t) && !isArtistBlocked(t.artist) && !isTrackFailedOrUnavailable(t) && Boolean(getTrackThumbUrl(t)));
       myWaveCurrentTracks = state.vibeTracks;
       renderVibeCards(state.vibeTracks);
       if (typeof renderSpotifyHome === 'function') renderSpotifyHome();
       const item = window.HomeCache && window.HomeCache.store && window.HomeCache.store['home_vibe'];
       const ts = (item && item.ts) ? item.ts : (safeJson('riff_my_wave_cache', null)?.ts || 0);
-      if (Date.now() - ts < 4 * 3600 * 1000) return true;
+      if (Date.now() - ts < 4 * 3600 * 1000) {
+        if (typeof waveFillInBackground === 'function') waveFillInBackground();
+        return true;
+      }
     }
     return await loadHomePage(forceRefresh);
   }
@@ -8266,7 +8273,8 @@ function bindCoverHoldZoom(wrapEl) {
         history: (state.history || []).slice(0, 30),
         favorites: (state.favorites || []).slice(0, 25),
         platform: 'youtube',
-        limit: 10,
+        source: (typeof getWaveSource === 'function' ? getWaveSource() : 'youtube'),
+        limit: 16,
         clientProfile: profile,
         seeds: profile.seeds,
         avoid: getWaveAvoid()
@@ -8288,6 +8296,7 @@ function bindCoverHoldZoom(wrapEl) {
           const seenKeys = new Set();
           for (const t of data.tracks) {
             if (isTrackBlocked(t) || isArtistBlocked(t.artist) || isTrackFailedOrUnavailable(t) || !getTrackThumbUrl(t)) continue;
+            if (typeof waveTrackMatchesSource === 'function' && !waveTrackMatchesSource(t)) continue;
             const cid = getTrackCanonicalId(t);
             const nkey = getTrackNormalizedKey(t.artist, t.title);
             if (!seenIds.has(cid) && !seenKeys.has(nkey)) {
@@ -8309,7 +8318,7 @@ function bindCoverHoldZoom(wrapEl) {
       state.isHotPicks = false;
       state.hotPicksTitle = '';
 
-      if (uniqueTracks.length < 5) {
+      if (uniqueTracks.length < 5 && !(typeof getWaveSource === 'function' && getWaveSource() === 'soundcloud')) {
         try {
           const hotRes = await fetch(`http://127.0.0.1:${state.serverPort}/api/hot?limit=12`);
           const hotData = await hotRes.json();
@@ -8350,7 +8359,7 @@ function bindCoverHoldZoom(wrapEl) {
       }
 
       if (!state.isHotPicks) uniqueTracks = blendFavoritesIntoWave(uniqueTracks);
-      uniqueTracks = uniqueTracks.filter(t => !isTrackBlocked(t) && !isArtistBlocked(t.artist) && !isTrackFailedOrUnavailable(t) && Boolean(getTrackThumbUrl(t)));
+      uniqueTracks = uniqueTracks.filter(t => !isTrackBlocked(t) && !isArtistBlocked(t.artist) && !isTrackFailedOrUnavailable(t) && Boolean(getTrackThumbUrl(t)) && (state.isHotPicks || typeof waveTrackMatchesSource !== 'function' || waveTrackMatchesSource(t)));
       myWaveCurrentTracks = uniqueTracks;
       state.vibeTracks = uniqueTracks;
       try { localStorage.setItem('riff_my_wave_cache', JSON.stringify({ ts: Date.now(), tracks: state.vibeTracks })); } catch (_) {}
@@ -8377,6 +8386,7 @@ function bindCoverHoldZoom(wrapEl) {
           vibeGrid.style.opacity = '1';
         }
       }
+      if (typeof waveFillInBackground === 'function') waveFillInBackground();
       return true;
     } catch (err) {
       if (!isRefresh) {
