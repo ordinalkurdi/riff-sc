@@ -1262,21 +1262,72 @@ async function fetchDirectYoutubeStreamServer(videoId, quality = 'medium') {
   }
 }
 
-async function resolveScTranscodingServer(trackObj, cid) {
+// Rough "how good does this sound" score for a SoundCloud transcoding.
+// SoundCloud presets: aac_256k (Go+), aac_160k, mp3_0_0 / mp3_1_0 (128k mp3),
+// opus_0_0 (64k opus). Opus 64k is the worst of these, yet it is often the
+// FIRST hls entry in the list, which is why some tracks sounded bad.
+function scTranscodingScore(t) {
+  const fmt = t.format || {};
+  const preset = String(t.preset || '').toLowerCase();
+  const mime = String(fmt.mime_type || '').toLowerCase();
+  const isOpus = /opus/.test(preset) || /opus|ogg/.test(mime);
+  const isAac = /aac|mp4a/.test(preset) || /mp4a|aac/.test(mime);
+  const isMp3 = !isOpus && !isAac && (/mp3/.test(preset) || /mpeg|mp3/.test(mime));
+  let kbps = 0;
+  const m = preset.match(/(\d{2,3})k/);
+  if (m) kbps = parseInt(m[1], 10);
+  else if (isMp3) kbps = 128;
+  else if (isOpus) kbps = 64;
+  else if (isAac) kbps = t.quality === 'hq' ? 160 : 128;
+  else kbps = t.quality === 'hq' ? 160 : 96;
+  const codecFactor = isOpus ? 1.5 : (isMp3 ? 0.9 : 1.0);
+  let score = kbps * codecFactor;
+  if (t.quality === 'hq') score += 5;
+  if (fmt.protocol === 'progressive') score += 0.5; // tie-break: no ffmpeg/HLS needed
+  return score;
+}
+
+async function resolveScTranscodingServer(trackObj, cid, authToken = null) {
   if (!trackObj || !trackObj.media || !Array.isArray(trackObj.media.transcodings)) return null;
-  const list = trackObj.media.transcodings.filter(t => !t.snipped);
-  const prog = list.find(t => t.format && t.format.protocol === 'progressive');
-  const hls = list.find(t => t.format && t.format.protocol === 'hls' && !/encrypted/i.test(t.format.mime_type || ''));
-  const chosen = prog || hls || list[0];
-  if (!chosen || !chosen.url || chosen.snipped === true) return null;
-  const sep = chosen.url.includes('?') ? '&' : '?';
+  const list = trackObj.media.transcodings
+    .filter(t => t && t.url && !t.snipped && t.format &&
+      (t.format.protocol === 'progressive' || t.format.protocol === 'hls') &&
+      !/encrypted/i.test(String(t.format.mime_type || '') + String(t.format.protocol || '') + String(t.preset || '')))
+    .sort((a, b) => scTranscodingScore(b) - scTranscodingScore(a));
   const auth = trackObj.track_authorization ? `&track_authorization=${encodeURIComponent(trackObj.track_authorization)}` : '';
-  const res = await fetch(`${chosen.url}${sep}client_id=${cid}${auth}`, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-  if (!res.ok) return null;
-  const j = await res.json();
-  const u = (j && j.url) ? j.url : null;
-  if (!u || u.includes('/preview/') || u.includes('cf-preview-media')) return null;
-  return u;
+  // Best first; fall through to the next one only if this one cannot be resolved.
+  for (const chosen of list) {
+    try {
+      const sep = chosen.url.includes('?') ? '&' : '?';
+      const headers = { 'User-Agent': 'Mozilla/5.0' };
+      if (authToken) headers.Authorization = `OAuth ${authToken}`;
+      let res = await fetch(`${chosen.url}${sep}client_id=${cid}${auth}`, { headers, signal: AbortSignal.timeout(15000) });
+      if (!res.ok && authToken && (res.status === 401 || res.status === 403)) {
+        res = await fetch(`${chosen.url}${sep}client_id=${cid}${auth}`, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000) });
+      }
+      if (!res.ok) continue;
+      const j = await res.json();
+      const u = (j && j.url) ? j.url : null;
+      if (!u || u.includes('/preview/') || u.includes('cf-preview-media')) continue;
+      return u;
+    } catch (_) {}
+  }
+  return null;
+}
+
+// Signed-in SoundCloud users (esp. Go+) get higher-quality transcodings when the
+// request carries their OAuth token. Falls back to anonymous if the token is bad.
+async function scApiGetTrackJson(url) {
+  let token = null;
+  try { token = await scAuth.getOauthToken(); } catch (_) {}
+  const baseHeaders = { 'User-Agent': 'Mozilla/5.0' };
+  let res;
+  if (token) {
+    res = await fetch(url, { headers: Object.assign({ Authorization: `OAuth ${token}` }, baseHeaders), signal: AbortSignal.timeout(15000) });
+    if (res.status === 401) { token = null; res = null; }
+  }
+  if (!res) res = await fetch(url, { headers: baseHeaders, signal: AbortSignal.timeout(15000) });
+  return { res, token };
 }
 
 let serverScClientId = 'tHVbSbDP4TaoMbPppngv6Tdry83vNbMQ';
@@ -1335,11 +1386,11 @@ async function fetchDirectSoundCloudStreamServer(scUrlOrId, queryFallback) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       if (idMatch && idMatch[1]) {
-        const r = await fetch(`https://api-v2.soundcloud.com/tracks/${idMatch[1]}?client_id=${cid}`, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        const { res: r, token: scTok } = await scApiGetTrackJson(`https://api-v2.soundcloud.com/tracks/${idMatch[1]}?client_id=${cid}`);
         if (r.status === 401 || r.status === 403) { cid = await refreshServerScClientId(); continue; }
         if (r.ok) {
           const tObj = await r.json();
-          const u = await resolveScTranscodingServer(tObj, cid);
+          const u = await resolveScTranscodingServer(tObj, cid, scTok);
           if (u && !u.includes('/preview/') && !u.includes('cf-preview-media')) {
             rememberScStreamMeta(u, tObj);
             return u;
@@ -1347,11 +1398,11 @@ async function fetchDirectSoundCloudStreamServer(scUrlOrId, queryFallback) {
         }
       }
       if (norm && /^https?:\/\/(?:www\.|m\.)?soundcloud\.com\/[^/]+\/[^/?#]+/i.test(norm)) {
-        const resv = await fetch(`https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(norm)}&client_id=${cid}`, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        const { res: resv, token: scTok2 } = await scApiGetTrackJson(`https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(norm)}&client_id=${cid}`);
         if (resv.status === 401 || resv.status === 403) { cid = await refreshServerScClientId(); continue; }
         if (resv.ok) {
           const tObj = await resv.json();
-          const u = await resolveScTranscodingServer(tObj, cid);
+          const u = await resolveScTranscodingServer(tObj, cid, scTok2);
           if (u && !u.includes('/preview/') && !u.includes('cf-preview-media')) {
             rememberScStreamMeta(u, tObj);
             return u;
@@ -2781,8 +2832,8 @@ async function cacheResolvedStreamToDisk(rawStreamUrl, primaryCleanId, secondary
     if (isHls) {
       const ffmpegBin = resolveBinary('ffmpeg');
       if (!ffmpegBin) throw new Error('ffmpeg unavailable for HLS cache');
-      await new Promise((resolve, reject) => {
-        const proc = spawn(ffmpegBin, ['-y', '-i', rawStreamUrl, '-vn', '-c:a', 'aac', '-b:a', '192k', tempPath], { windowsHide: true });
+      const runFfmpegHls = (codecArgs) => new Promise((resolve, reject) => {
+        const proc = spawn(ffmpegBin, ['-y', '-i', rawStreamUrl, '-vn'].concat(codecArgs, [tempPath]), { windowsHide: true });
         const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch (_) {} reject(new Error('ffmpeg hls timeout')); }, 120000);
         proc.on('close', code => {
           clearTimeout(timer);
@@ -2791,6 +2842,16 @@ async function cacheResolvedStreamToDisk(rawStreamUrl, primaryCleanId, secondary
         });
         proc.on('error', err => { clearTimeout(timer); reject(err); });
       });
+      // Stream-copy keeps SoundCloud's original audio bit-for-bit. Re-encoding a
+      // lossy stream to AAC would only lower quality; do it only as a fallback.
+      try {
+        await runFfmpegHls(['-c:a', 'copy']);
+        const copied = await fs.promises.stat(tempPath).catch(() => null);
+        if (!copied || copied.size <= 16000) throw new Error('copy produced no data');
+      } catch (_) {
+        try { await fs.promises.unlink(tempPath); } catch (_) {}
+        await runFfmpegHls(['-c:a', 'aac', '-b:a', '256k']);
+      }
       const stat = await fs.promises.stat(tempPath);
       if (stat.size > 16000) {
         await fs.promises.rename(tempPath, finalPath);

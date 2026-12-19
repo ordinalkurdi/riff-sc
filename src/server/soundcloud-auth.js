@@ -583,5 +583,6 @@ module.exports = {
   getPlaylistTracks,
   isAvailable,
   persistSessionCookies,
+  getOauthToken,
   ScAuthError
 };
