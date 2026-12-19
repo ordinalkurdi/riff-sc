@@ -21,7 +21,10 @@
 //           tracks (bare ids for big playlists; resolve via GET /tracks?ids=)
 //
 // The token is never written to disk by us; it lives in the partition cookie
-// jar only.
+// jar only. Chromium DROPS session cookies (no expiry) when the app exits, so
+// after every login (and on startup/status checks) we re-issue the SoundCloud
+// cookies with an explicit expiry and flush the cookie store to disk. Without
+// this the login only lasts until the app is closed.
 
 const electron = (function () {
   try { return require('electron'); } catch (e) { return null; }
@@ -70,6 +73,12 @@ function init({ getClientId, getCachedIdSet }) {
   if (getClientId) deps.getClientId = getClientId;
   if (getCachedIdSet) deps.getCachedIdSet = getCachedIdSet;
   registerIpc();
+  if (isAvailable() && electron.app) {
+    electron.app.whenReady().then(() => persistSessionCookies(true)).catch(() => {});
+    electron.app.on('before-quit', () => {
+      try { scSession().cookies.flushStore().catch(() => {}); } catch (e) {}
+    });
+  }
 }
 
 function scSession() {
@@ -87,6 +96,49 @@ async function getOauthToken() {
   } catch (e) {
     return null;
   }
+}
+
+// ---- cookie persistence ---------------------------------------------------
+
+const COOKIE_LIFETIME_S = 180 * 24 * 60 * 60; // ~6 months
+const PERSIST_THROTTLE_MS = 60 * 1000;
+let lastPersistAt = 0;
+
+function isScCookieDomain(domain) {
+  const d = String(domain || '').toLowerCase();
+  return d.includes('soundcloud.com') || d.includes('sndcdn.com');
+}
+
+// Turn SoundCloud session cookies into persistent ones and write the cookie
+// store to disk so the sign-in survives an app restart.
+async function persistSessionCookies(force = false) {
+  if (!isAvailable()) return;
+  if (!force && Date.now() - lastPersistAt < PERSIST_THROTTLE_MS) return;
+  lastPersistAt = Date.now();
+  try {
+    const ses = scSession();
+    const all = await ses.cookies.get({});
+    const expirationDate = Math.floor(Date.now() / 1000) + COOKIE_LIFETIME_S;
+    for (const c of all) {
+      if (!isScCookieDomain(c.domain) || !c.value) continue;
+      if (!c.session && c.expirationDate) continue; // already persistent
+      const host = String(c.domain || '').replace(/^\./, '');
+      const path = c.path || '/';
+      const details = {
+        url: `http${c.secure ? 's' : ''}://${host}${path}`,
+        name: c.name,
+        value: c.value,
+        path,
+        secure: !!c.secure,
+        httpOnly: !!c.httpOnly,
+        expirationDate
+      };
+      if (!c.hostOnly && c.domain) details.domain = c.domain;
+      if (c.sameSite) details.sameSite = c.sameSite;
+      try { await ses.cookies.set(details); } catch (e) {}
+    }
+    await ses.cookies.flushStore();
+  } catch (e) {}
 }
 
 async function requireClientId() {
@@ -287,6 +339,7 @@ async function getStatus() {
   }
   const token = await getOauthToken();
   if (!token) return { authenticated: false, profile: null };
+  persistSessionCookies(false).catch(() => {});
   try {
     const profile = await getProfile(false);
     return {
@@ -463,6 +516,7 @@ function startLogin() {
           }
         } catch (e) {}
       }
+      if (profile) await persistSessionCookies(true);
       try { if (!win.isDestroyed()) win.close(); } catch (e) {}
       resolve({ ok: !!profile, profile });
     };
@@ -528,5 +582,6 @@ module.exports = {
   getLikedPlaylists,
   getPlaylistTracks,
   isAvailable,
+  persistSessionCookies,
   ScAuthError
 };

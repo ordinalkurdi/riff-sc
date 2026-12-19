@@ -93,7 +93,7 @@
       var data = await res.json();
       if (data && data.success) return;
       // Not signed in is the normal case for local-only users: stay quiet.
-      if (data && data.code === 'NOT_AUTHENTICATED') return;
+      if (data && data.code === 'NOT_AUTHENTICATED') { loadScAccount(); return; }
       scToast('Saved locally, but the SoundCloud like failed: ' + ((data && data.error) || 'unknown error'), 'error');
     } catch (e) {
       scToast('Saved locally, but the SoundCloud like failed', 'error');
